@@ -9,7 +9,7 @@ tags:
 - Foundry Agent Service
 - Virtual Network
 ---
-仮想ネットワーク挿入 (network injection) を構成した Microsoft Foundry リソースを削除した後、エージェント用サブネットが `InUseSubnetCannotBeDeleted` で削除できなくなることがあります。この記事では、その原因と正しい削除順序、同じ名前で再作成できない場合の対処、および設計段階での回避方法について、公開ドキュメントに基づいてご紹介します。
+仮想ネットワーク挿入 (network injection) を構成した Microsoft Foundry リソースを削除した後、エージェント用サブネットが `InUseSubnetCannotBeDeleted` で削除できなくなることがあります。この記事では、削除の順序と事前に確認するリソース ロック、消去 (purge) 後もサブネットを削除できない場合の対処をご紹介します。同じ名前で再作成できない場合や、設計段階での回避方法についてもご案内します。
 
 <!-- more -->
 <br>
@@ -62,7 +62,7 @@ Subnet requires any of the following delegation(s) [Microsoft.App/environments] 
                これが残っている間は削除も再利用もできない。
 ```
 
-片付ける向きは、この図の上から下です。**上にある capability host を解放すると、下の SAL が外れ、サブネットを削除できるようになります。** 逆に、下のサブネットから先に消そうとしても失敗します。
+片付ける順番は、この図の上から下です。**Foundry 側のリソースを片付け、SAL が解放されたことを確認してからサブネットを削除します。** SAL が残っている間は、サブネットを削除できません。
 
 サブネットの委任そのものについても、[Azure Virtual Network でのサブネット委任](https://learn.microsoft.com/ja-jp/azure/virtual-network/subnet-delegation-overview) に次の記載があります。
 
@@ -84,7 +84,8 @@ List — Gets a list of service association links for a subnet.
 | 現在の状況 | 読む節 |
 | --- | --- |
 | これから環境を削除する | 「正しい削除順序」 |
-| 削除したのにサブネットが削除できない | 「消去 (purge) を実行する」の後に「SAL の解放を確認する」 |
+| Foundry リソースを削除したが、まだ消去 (purge) していない | 「消去 (purge) を実行する」 |
+| 消去 (purge) してもサブネットを削除できない | 「SAL の解放を確認する」 |
 | 同じ名前で作り直せない | 「同じ名前で再作成できない場合」 |
 | アカウントは残して作り直したい | 「capability host を削除する」 |
 | これから構築する / 作り直しを繰り返す | 「設計で回避する」 |
@@ -98,14 +99,20 @@ List — Gets a list of service association links for a subnet.
 ***
 ## 正しい削除順序
 
+**削除を始める前にリソース ロックを確認する**
+
+まず、委任されたエージェント用サブネットに **削除** ロック (`CanNotDelete`) が適用されていないか確認します。[ロックは親のスコープから継承される](https://learn.microsoft.com/ja-jp/azure/azure-resource-manager/management/lock-resources#lock-inheritance) ため、仮想ネットワーク (VNet)、VNet を含むリソース グループ、サブスクリプションも確認してください。Foundry と VNet が別のリソース グループにある場合は、VNet 側のロックも確認します。
+
+削除ロックがあると、Azure による SAL の解放が妨げられることがあります。影響範囲を確認し、ロックの管理者の承認を得たうえで、対象のロックを削除作業の前に一時的に解除します。作業が完了したら、残すリソースやリソース グループなどに必要なロックを戻してください。
+
 | 順序 | 操作 | 補足 |
 | --- | --- | --- |
 | 1 | プロジェクトの capability host を削除 | アカウント側より先に削除します |
 | 2 | アカウントの capability host を削除 | 既定名は `<accountName>@aml_aiagentservice` |
 | 3 | プロジェクトを削除 | 入れ子のプロジェクトが残っているとアカウントを削除できません |
 | 4 | Foundry リソースを削除 (delete) | この時点ではまだソフト削除の状態です |
-| 5 | Foundry リソースを消去 (purge) | ここまで実施して初めて後片付けが走ります |
-| 6 | SAL の解放を待つ | サブネットから `legionservicelink` が消えるまで待ちます |
+| 5 | Foundry リソースを消去 (purge) | ソフト削除された Foundry リソースを完全に削除します |
+| 6 | SAL の解放を確認する | サブネットから `legionservicelink` が消えたことを確認します |
 | 7 | サブネット / 仮想ネットワークを削除 | 最後に削除します |
 
 [Foundry Agent Service のプライベート ネットワークを設定する](https://learn.microsoft.com/ja-jp/azure/foundry/agents/how-to/virtual-networks) の「制限」にも、この順序が明記されています。
@@ -115,7 +122,7 @@ List — Gets a list of service association links for a subnet.
 Foundry リソースと仮想ネットワークを最後に削除します。仮想ネットワークを削除する前に、Foundry リソースを削除して消去します。
 ```
 
-順序を守らずに削除してしまった場合の復旧方法も、同ドキュメントのトラブルシューティング ガイドに記載があります。
+Foundry リソースを削除したものの、まだ消去 (purge) していない場合の対処も、同ドキュメントのトラブルシューティング ガイドに記載があります。
 
 ```
 1 つの解決策は、Azure ポータルで Foundry リソース ページに移動し、削除されたリソースの管理を選択することです。
@@ -320,7 +327,7 @@ Contributor を使用してリソースを消去する場合、ロールはサ�
 ***
 ## SAL の解放を確認する
 
-消去 (purge) を実行しても、SAL はその瞬間に消えるわけではありません。サブネットの `serviceAssociationLinks` プロパティを次のコマンドで確認し、出力が空になればサブネットの削除・再利用が可能な状態です。
+消去 (purge) の完了と SAL の解放は別です。サブネットを削除または再利用する前に、次の参照用コマンドで `serviceAssociationLinks` を確認してください。コマンドが正常に終了し、出力が空であれば、サブネットに SAL は残っていません。
 
 ```bash
 az network vnet subnet show \
@@ -330,19 +337,22 @@ az network vnet subnet show \
   --query "serviceAssociationLinks[].name" -o tsv
 ```
 
-待ち時間の目安は、[クリーンアップ スクリプト](https://github.com/microsoft-foundry/foundry-samples/tree/main/infrastructure/infrastructure-setup-bicep/deployment-tools/cleanup) の README の記述が参考になります。
+SAL の解放は非同期です。[クリーンアップ スクリプト](https://github.com/microsoft-foundry/foundry-samples/tree/main/infrastructure/infrastructure-setup-bicep/deployment-tools/cleanup) は最大 20 分待機しますが、同スクリプトの README では、サービス側の処理に最大 24 時間かかることがあると案内しています。20 分経過した時点で SAL が残っていても、それだけでは失敗とは限りません。
 
-```
-Waits for service association links to be removed from subnets (up to 20 min). SAL removal happens asynchronously after caphost
-deletion. If SALs are still present after 20 minutes, the script warns you to check again later - backend cleanup can take up to 24 hours.
-```
+**消去 (purge) 後も `legionservicelink` が残る場合**
 
-まず 20 分ほど待ち、それでも残っている場合はバックエンドのクリーンアップ待ちとして最大 24 時間を見込みます。20 分経過した時点で SAL が残っていても、それだけでは不具合とは限りません。
+削除作業中にサブネットに削除ロックが適用されていた場合、Foundry リソースの消去が完了しても SAL が残ることがあります。後からロックを解除しても、SAL の解放処理が自動で再試行されるとは限りません。
+
+1. サブネットに適用される削除ロックを確認します。まだ適用されている場合は、影響範囲を確認し、管理者の承認を得て一時的に解除します。
+2. 上記のコマンドで `legionservicelink` が残っているか確認します。ロックが適用されておらず、通常の非同期処理を待ってもリンクが残る場合は、[Azure サポート リクエストを作成](https://learn.microsoft.com/ja-jp/azure/azure-portal/supportability/how-to-create-azure-support-request) してください。対象サブネットのリソース ID、エラー メッセージ、消去 (purge) の日時を添えてください。ロックを解除した場合は、その日時もお知らせください。
+
+SAL は Azure のサービスが管理するため、リンクを直接削除しないでください。
 
 参考ドキュメント:
 - [az network vnet subnet show](https://learn.microsoft.com/ja-jp/cli/azure/network/vnet/subnet?view=azure-cli-latest#az-network-vnet-subnet-show)
 - [Service Association Links - REST API (Azure Virtual Networks)](https://learn.microsoft.com/en-us/rest/api/virtualnetwork/service-association-links?view=rest-virtualnetwork-2025-07-01)
 - [Foundry Private Network Cleanup (foundry-samples)](https://github.com/microsoft-foundry/foundry-samples/tree/main/infrastructure/infrastructure-setup-bicep/deployment-tools/cleanup)
+- [Azure Virtual Network のサブネット削除のトラブルシューティング](https://learn.microsoft.com/ja-jp/troubleshoot/azure/virtual-network/virtual-network-troubleshoot-cannot-delete-modify-subnet#service-association-links)
 
 <br>
 
@@ -407,7 +417,7 @@ another resource
 ***
 ## 設計で回避する
 
-この事象は、いったん発生すると待つ以外の選択肢がほとんどありません。作り直しを繰り返す検証環境ほど、設計側で回避しておく価値があります。
+環境を繰り返し作り直す場合は、削除前のロック確認に加えて、次の構成もご検討ください。
 
 **1. 仮想ネットワークを Foundry とは別のリソース グループに置く**
 
@@ -419,7 +429,7 @@ another resource
 いいえ。仮想ネットワークと Foundry リソースは同じリソース グループ内に存在する必要はありませんが、同じリージョンに存在する必要があります。
 ```
 
-仮想ネットワークを常設のリソース グループに分離しておけば、Foundry 側のリソース グループを一括削除しても仮想ネットワークには一切触れないため、`InUseSubnetCannotBeDeleted` でリソース グループの削除自体が失敗する事態を避けられます。
+仮想ネットワークを別のリソース グループに分離すると、Foundry 側のリソースを整理するときに仮想ネットワークを残せます。ただし、リソース グループを分けても、仮想ネットワーク側の削除ロックは別途確認が必要です。
 
 **2. エージェント サブネットを共有しない**
 
@@ -434,7 +444,7 @@ another resource
 
 **3. 予備のエージェント サブネットを用意しておく**
 
-SAL の解放を待てない状況で再デプロイしたい場合は、あらかじめ用意しておいた別のサブネット (たとえば `snet-agent-01` と `snet-agent-02`) に切り替えるのが最も速い回避策です。前のサブネットの SAL はバックエンドで解放されるまで放置し、解放を確認してから片付けます。
+SAL の解放を待てない状況で再デプロイしたい場合は、あらかじめ用意しておいた別のサブネット (たとえば `snet-agent-01` と `snet-agent-02`) を使う方法があります。元のサブネットは SAL が消えたことを確認してから片付けてください。
 
 なお、サブネットを再利用する場合、`Microsoft.App/environments` への委任はそのまま残して構いません。新しい Foundry リソースでも同じ委任が必要になるためです。委任の削除が必要になるのは、サブネット自体を削除する場合のみです。
 
@@ -446,6 +456,7 @@ SAL の解放を待てない状況で再デプロイしたい場合は、あら�
 ***
 `変更履歴`
 `2026/09/10 created by KazuyaOnuki`
+`2026/11/27 削除前のロック確認と、消去後も SAL が残る場合の対処を追記`
 
 ※ 本記事は 「[jpaiblog について](https://jpaiblog.github.io/blog/2020/01/01/about-jpaiblog/)」 の留意事項に準じます。  
 ※ 併せて 「[ホームページ](https://jpaiblog.github.io/blog/)」 および 「[記事一覧](https://jpaiblog.github.io/blog/archives/)」 もご参照いただければ幸いです。  
